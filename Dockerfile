@@ -11,8 +11,10 @@ COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /uvx /bin/
 
 WORKDIR /app
 
-# Install dependencies first (better layer caching).
-COPY pyproject.toml ./
+# Install dependencies first (better layer caching). README.md is copied too
+# because pyproject.toml references it (readme = "README.md"), so the project
+# build below needs it present.
+COPY pyproject.toml README.md ./
 RUN uv sync --no-dev --no-install-project
 
 # Copy the app + scripts and install the project itself.

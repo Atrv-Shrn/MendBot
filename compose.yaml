@@ -1,15 +1,31 @@
-# Local/containerised MendBot. Point GitHub's webhook at the tunnelled URL
-# (ngrok / cloudflared) in front of port 8000. Secrets live in .env.
+# Always-on MendBot: the app + a Cloudflare named tunnel for a STABLE public
+# webhook URL. Point GitHub's webhook at https://<your-hostname>/webhook.
+# Secrets (incl. TUNNEL_TOKEN) live in .env — see .env.example.
 services:
   mendbot:
     build: .
-    ports:
-      - "8000:8000"
     env_file:
       - .env
+    # No published host port: the Cloudflare tunnel is the only ingress.
+    # cloudflared reaches this container as http://mendbot:8000 over the
+    # internal network. (Add `ports: ["8000:8000"]` if you want local access.)
+    expose:
+      - "8000"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      # Token from the Cloudflare Zero Trust dashboard (Networks -> Tunnels ->
+      # your tunnel -> install/token). Interpolated from .env by compose.
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on:
+      mendbot:
+        condition: service_healthy
+    restart: unless-stopped

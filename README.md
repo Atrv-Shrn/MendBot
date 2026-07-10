@@ -39,7 +39,7 @@ tests/                    # webhook/HMAC + tool guards + stubbed agent loop
 ## Setup
 
 Deployment is **Docker only** — one image bundles the FastAPI app, the uvicorn
-server, and a Cloudflare tunnel. The entire setup is: fill in `.env`, then
+server, and an ngrok tunnel. The entire setup is: fill in `.env`, then
 `docker compose up`. There is no other supported way to run it in production.
 
 ### 1. Create your GitHub App
@@ -122,7 +122,7 @@ and put any tunnel in front of port 8000:
 
 ```bash
 uv run uvicorn app.main:app --port 8000
-cloudflared tunnel --url http://localhost:8000   # or ngrok, in another terminal
+ngrok http 8000   # in another terminal
 ```
 
 This is a development convenience only — production is `docker compose up` (see

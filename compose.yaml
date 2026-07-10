@@ -1,0 +1,15 @@
+# Local/containerised MendBot. Point GitHub's webhook at the tunnelled URL
+# (ngrok / cloudflared) in front of port 8000. Secrets live in .env.
+services:
+  mendbot:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

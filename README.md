@@ -53,12 +53,18 @@ https://github.com/settings/apps/new
 - **Webhook secret:** make one up (you'll paste the same value into `.env`).
 - **Generate a private key** (`.pem`), note the **App ID**, and **Install** the App on your repo(s).
 
-### 2. Create a Cloudflare tunnel
+### 2. Create an ngrok tunnel
 
-This is how GitHub reaches your container with a stable URL and no open ports. In
-the Cloudflare Zero Trust dashboard: **Networks → Tunnels → Create a tunnel**, add
-a **Public Hostname** routed to the service `http://mendbot:8000`, and copy the
-tunnel **token**. Use `https://<that-hostname>/webhook` as the Webhook URL above.
+This is how GitHub reaches your container without opening ports. Sign up (free)
+at [ngrok.com](https://ngrok.com), then from the dashboard grab two things:
+
+- **Your Authtoken** → `NGROK_AUTHTOKEN` in `.env`.
+- A free **static Domain** (Domains → create one, looks like
+  `your-name.ngrok-free.app`) → `NGROK_DOMAIN` in `.env`. A static domain keeps
+  the webhook URL stable across restarts, so you set it on GitHub only once.
+
+Use `https://<NGROK_DOMAIN>/webhook` as the Webhook URL above. (ngrok is meant
+for testing rather than heavy production, but it's the supported tunnel here.)
 
 ### 3. Fill in `.env`
 
@@ -76,7 +82,8 @@ commented with exactly what each one is and where to get it. In short:
 | `GITHUB_WEBHOOK_SECRET` | The secret you set on the App (step 1) |
 | `BOT_LOGIN` | Your App's name, lower-cased, `+ [bot]` (e.g. `acmebot[bot]`) |
 | `OLLAMA_API_KEY` | https://ollama.com/cloud |
-| `TUNNEL_TOKEN` | The Cloudflare tunnel token (step 2) |
+| `NGROK_AUTHTOKEN` | ngrok dashboard → Your Authtoken (step 2) |
+| `NGROK_DOMAIN` | ngrok dashboard → Domains → your free static domain (step 2) |
 
 > ⚠️ Fill this in **before** `docker compose up`. MendBot reads `.env` once at
 > startup; a missing value means the container boots but silently can't

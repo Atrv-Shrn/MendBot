@@ -49,9 +49,12 @@ https://github.com/settings/apps/new
 
 - **Permissions:** Pull requests — *Read & write*; Contents — *Read & write*; Metadata — *Read-only*.
 - **Subscribe to events:** *Pull request*.
-- **Webhook URL:** `https://<your-tunnel-hostname>/webhook` (the hostname comes from step 2).
+- **Webhook URL:** `https://<NGROK_DOMAIN>/webhook` — use the static ngrok domain
+  from step 2 (reserve it first; it's a 30-second job).
 - **Webhook secret:** make one up (you'll paste the same value into `.env`).
-- **Generate a private key** (`.pem`), note the **App ID**, and **Install** the App on your repo(s).
+- **Generate a private key** (`.pem`) and note the **App ID** — both go into `.env`.
+
+(You'll *install* the App on a repo in step 5, after the server is up.)
 
 ### 2. Create an ngrok tunnel
 
@@ -95,8 +98,38 @@ commented with exactly what each one is and where to get it. In short:
 docker compose up --build
 ```
 
-That's the whole deployment. The app, the server, and the tunnel come up
-together; point your App's webhook at the tunnel hostname and open a PR.
+The app, the server, and the ngrok tunnel come up together. Confirm it's live:
+open **http://localhost:4040** (ngrok's inspector) — you should see the tunnel
+running on your `NGROK_DOMAIN`. The container has no other exposed port; ngrok is
+the only way in.
+
+### 5. Install the App on a repo
+
+Creating the App (step 1) does **not** put it on any repository — you have to
+*install* it:
+
+1. Go to your App's page: **https://github.com/settings/apps/<your-app-name>**
+   (or GitHub → Settings → Developer settings → GitHub Apps → your App).
+2. Click **Install App** in the left sidebar.
+3. Choose the account/org, then **All repositories** or **Only select
+   repositories** → pick the repo(s) you want MendBot to review → **Install**.
+
+To review a repo you don't own, the repo's owner installs it there the same way
+(public Apps show an **Install** button on the App's public page).
+
+### 6. Test it
+
+Open (or reopen) a pull request on an installed repo. Within a few seconds:
+
+- **http://localhost:4040** shows the incoming `POST /webhook` (look for a `202`).
+- `docker compose logs -f mendbot` shows the event being handled.
+- The PR gets a MendBot review comment (and a safe-fix commit, if warranted).
+
+If nothing happens, check: the App's **Webhook URL** is exactly
+`https://<NGROK_DOMAIN>/webhook`, the App is **installed** on that repo, and the
+PR isn't a draft (drafts are skipped). GitHub also records every delivery under
+your App → **Advanced → Recent Deliveries**, with the response code and a
+**Redeliver** button — the fastest way to debug.
 
 ---
 

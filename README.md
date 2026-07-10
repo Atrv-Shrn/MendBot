@@ -38,27 +38,68 @@ tests/                    # webhook/HMAC + tool guards + stubbed agent loop
 
 ## Setup
 
-1. **Create a GitHub App** with:
-   - **Webhook** URL set to your tunnelled `/webhook` (e.g. `https://<tunnel>/webhook`) and a webhook secret.
-   - **Permissions:** PRs — *Read & write* (comments + commits); Contents — *Read & write*; Metadata — *Read*.
-   - **Events:** *Pull request*.
-   - Note the **App ID**, generate a **private key (PEM)**, and install the app on your sandbox repo.
-2. **Configure Ollama Cloud** — get an API key at https://ollama.com/cloud.
-3. **Copy and fill in env:**
-   ```bash
-   cp .env.example .env
-   # fill in GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET,
-   #       OLLAMA_API_KEY, OLLAMA_BASE_URL, OLLAMA_MODEL
-   ```
-4. **Install deps:**
-   ```bash
-   uv sync --extra dev
-   ```
+Deployment is **Docker only** — one image bundles the FastAPI app, the uvicorn
+server, and a Cloudflare tunnel. The entire setup is: fill in `.env`, then
+`docker compose up`. There is no other supported way to run it in production.
 
-## The gating check (run this first)
+### 1. Create your GitHub App
 
-The whole design assumes the model reliably emits tool calls. Verify it before
-trusting the agent:
+You host your own instance, so you create your own App (you pick the name/branding):
+https://github.com/settings/apps/new
+
+- **Permissions:** Pull requests — *Read & write*; Contents — *Read & write*; Metadata — *Read-only*.
+- **Subscribe to events:** *Pull request*.
+- **Webhook URL:** `https://<your-tunnel-hostname>/webhook` (the hostname comes from step 2).
+- **Webhook secret:** make one up (you'll paste the same value into `.env`).
+- **Generate a private key** (`.pem`), note the **App ID**, and **Install** the App on your repo(s).
+
+### 2. Create a Cloudflare tunnel
+
+This is how GitHub reaches your container with a stable URL and no open ports. In
+the Cloudflare Zero Trust dashboard: **Networks → Tunnels → Create a tunnel**, add
+a **Public Hostname** routed to the service `http://mendbot:8000`, and copy the
+tunnel **token**. Use `https://<that-hostname>/webhook` as the Webhook URL above.
+
+### 3. Fill in `.env`
+
+```bash
+cp .env.example .env
+```
+
+Then open `.env` and fill in every value marked **[REQUIRED]** — it is fully
+commented with exactly what each one is and where to get it. In short:
+
+| Value | Where it comes from |
+|---|---|
+| `GITHUB_APP_ID` | Your App's settings page (step 1) |
+| `GITHUB_APP_PRIVATE_KEY` | The `.pem` you generated — **one-line `\n`-escaped form** (see `.env.example`) |
+| `GITHUB_WEBHOOK_SECRET` | The secret you set on the App (step 1) |
+| `BOT_LOGIN` | Your App's name, lower-cased, `+ [bot]` (e.g. `acmebot[bot]`) |
+| `OLLAMA_API_KEY` | https://ollama.com/cloud |
+| `TUNNEL_TOKEN` | The Cloudflare tunnel token (step 2) |
+
+> ⚠️ Fill this in **before** `docker compose up`. MendBot reads `.env` once at
+> startup; a missing value means the container boots but silently can't
+> authenticate, verify webhooks, or reach the model.
+
+### 4. Start it
+
+```bash
+docker compose up --build
+```
+
+That's the whole deployment. The app, the server, and the tunnel come up
+together; point your App's webhook at the tunnel hostname and open a PR.
+
+---
+
+The sections below are for **local development** on the code itself (not required
+to run MendBot).
+
+## The gating check
+
+Before trusting the agent, verify the model reliably emits tool calls (needs deps
+installed locally: `uv sync --extra dev`).
 
 ```bash
 uv run python scripts/probe_toolcalling.py
@@ -67,20 +108,18 @@ uv run python scripts/probe_toolcalling.py
 It prints `PASS` only if `glm-5.2:cloud` emits a correct `tool_call` on the first
 turn and completes a get→act observation loop.
 
-## Run it
+## Run the server locally (dev only)
 
-**Laptop + tunnel (dev/demo):**
+For iterating on the code without Docker, you can run the ASGI server directly
+and put any tunnel in front of port 8000:
+
 ```bash
-uv run uvicorn app.main:app --port 8000          # in one terminal
-cloudflared tunnel --url http://localhost:8000   # in another (or ngrok)
-# point the GitHub App's webhook at the tunnelled URL
+uv run uvicorn app.main:app --port 8000
+cloudflared tunnel --url http://localhost:8000   # or ngrok, in another terminal
 ```
 
-**Docker (same image, all stages):**
-```bash
-docker compose up --build
-# tunnel in front of port 8000
-```
+This is a development convenience only — production is `docker compose up` (see
+[Setup](#setup)).
 
 ## Test a PR without a webhook
 

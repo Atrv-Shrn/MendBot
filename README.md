@@ -92,7 +92,7 @@ sequenceDiagram
         F->>GH: blobs → tree → commit → update ref
         GH-->>F: one clean commit
     else head moved mid-run
-        F-->>Ag: drop staged fixes; comment still stands
+        F-->>Ag: drop staged fixes (comment still stands)
     end
 ```
 
@@ -267,8 +267,6 @@ A few deliberate choices shaped how this was built:
 - **Stateless, no datastore**: GitHub is the source of truth; each event is self-contained, so there's nothing to migrate, back up, or corrupt.
 - **A comment, not a merge gate**: the verdict is recorded *in* the review comment, a smaller social contract than a formal blocking review.
 - **One image, every stage**: laptop → Compose → VPS is a config change, never a rebuild.
-
-Full "why X over Y" rationale is in [`docs/SPEC.md`](docs/SPEC.md).
 
 ---
 

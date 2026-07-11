@@ -1,40 +1,128 @@
-# MendBot
+# 🩹 MendBot
 
-A self-hosted **GitHub App** that acts as an **autonomous PR-reviewing agent**.
-When a pull request opens, MendBot is handed the PR and a toolbox and **decides
-its own course of action** — read the diff, pull more file context, roast the
-code, push a safe fix, render a verdict — reasoning in a loop rather than
-following a fixed pipeline.
+**A self-hosted GitHub App that reviews your pull requests as an autonomous agent — and pushes safe fixes when it finds them.**
 
-Built on a **LangGraph `create_agent`** ReAct loop + **LangChain tools**,
-powered by **Ollama Cloud** (`glm-5.2:cloud`).
+> On a PR event, MendBot is handed the PR and a toolbox and **decides its own course of action** — read the diff, pull more file context, roast the code, push a fix, render a verdict. The **agent is free**; the **tools are strict**.
 
-> **Safety model:** the agent is *free* (it chooses what to do and when); the
-> tools are *strict* (every write is guarded). MendBot only ever writes to a PR's
-> head branch, only edits files already in the diff, refuses oversized edits, and
-> collapses all fixes into one clean commit — dropped entirely if the head moved
-> mid-run. No reasoning path can damage a repo.
+I built MendBot to explore and learn **LangChain** and **LangGraph** end to end. I kept the project mostly *that pair*: the reasoning loop is LangGraph's `create_agent`, the tools and model binding are LangChain, and the code I wrote sits around those seams. The point was to see the frameworks doing what they're actually *for* — a loop over tools that the model drives — rather than a wrapper around a single model call. It's a personal learning project, not production software, but every design decision is deliberate and documented in [`docs/SPEC.md`](docs/SPEC.md).
 
-See [`docs/SPEC.md`](docs/SPEC.md) for the full design.
+## What it does
 
-## Layout
+Open (or update) a pull request on a repo MendBot is installed on, and within a few seconds it:
 
+1. **Reads the diff** — and pulls the full text of files it needs more context on.
+2. **Reviews and roasts it** — one comment with a summary, findings, and a `approve` / `comment` / `changes` verdict.
+3. **Pushes a safe fix** — *only* when it spots something obviously safe and localized. Many small edits collapse into **one clean commit** on the PR's head branch. When nothing warrants a fix, it just comments.
+
+There is no fixed `fetch → review → fix → comment` pipeline. MendBot *decides* whether and when to do each of these — a **ReAct-style loop**, not an n8n-style workflow where the model fills one slot. That autonomy is the whole point of the project.
+
+## How it fits together
+
+GitHub can't reach a container on your laptop directly, so an **ngrok** tunnel carries webhooks *in*; MendBot's calls back to GitHub go *out* directly over HTTPS.
+
+```mermaid
+flowchart LR
+    Dev["Developer<br/>opens a PR"] --> GH["GitHub"]
+    GH -->|"webhook (HMAC-signed)"| NG["ngrok tunnel"]
+    NG -->|"inbound"| WH["FastAPI /webhook"]
+    WH -->|"verify + queue"| BG["BackgroundTask:<br/>run the agent"]
+    BG --> AG["LangGraph agent loop<br/>(reason → act → observe)"]
+    AG -->|"tool calls"| T["5 guarded tools"]
+    T -->|"outbound: direct HTTPS"| API["api.github.com"]
+    AG -->|"review comment + verdict<br/>+ optional 1 fix commit"| API
 ```
-app/
-  main.py        # FastAPI /webhook + /health, HMAC verify, event rules
-  agent.py       # create_agent + system prompt + run_agent(payload)
-  tools.py       # 5 @tool funcs + guards (get_pr_diff/get_file/post_review/push_safe_fix/finish)
-  run_state.py   # per-run context the tools share
-  github_app.py  # GitHub App auth (JWT -> install token) + raw I/O + single-commit push
-  llm.py         # ChatOllama bound to Ollama Cloud
-  models.py      # Edit / verdict types
-  config.py      # env config (pydantic-settings)
-scripts/
-  probe_toolcalling.py   # gating check: does the model emit tool calls?
-  verify_agent_live.py   # run a live review against a real PR (no webhook)
-  send_test_webhook.py   # send a signed synthetic webhook to a local instance
-tests/                    # webhook/HMAC + tool guards + stubbed agent loop
+
+The key handoff is **fast-in, slow-out**: `/webhook` verifies the signature and returns `202` in milliseconds, then the slow, bursty agent runs in a FastAPI `BackgroundTask`. GitHub's short webhook budget never waits on the model. Inbound webhooks arrive through ngrok; outbound API calls go straight to `api.github.com` and don't pass back through the tunnel.
+
+## An agent, not an automation
+
+MendBot runs **one agent per PR event**. Its goal is "review this PR well," and it loops — **reason → call a tool → observe the result → reason again** — until it calls `finish` or hits the step cap. There's no hardcoded order: a run might read a file *before* judging, fix *then* re-read, or just comment and stop.
+
+```mermaid
+flowchart TB
+    LLM["glm-5.2:cloud reasons"] -->|"tool call"| T{"which tool?"}
+    T -->|get_pr_diff| D["read the diff"]
+    T -->|get_file| G["read a full file"]
+    T -->|post_review| C["comment + roast"]
+    T -->|push_safe_fix| F["stage a fix<br/>(tool-guarded)"]
+    T -->|finish| DONE["verdict + flush commit"]
+    D --> LLM
+    G --> LLM
+    C --> LLM
+    F --> LLM
 ```
+
+The loop itself is LangGraph's `create_agent`; I don't hand-roll the control flow. What I supply is the **system prompt** (the goal, the roast persona, the judgment policy — prefer commenting over fixing when unsure) and the tools it's allowed to call.
+
+## The safety model
+
+Giving a bot commit access to strangers' branches only works if it *cannot* do damage, no matter how it reasons. So autonomy is over *choice of action*, never over *what an action is allowed to do* — every dangerous capability is gated inside the tool body:
+
+- **Head branch only** — never a base or protected branch.
+- **In-diff files only** — the fix tool edits files already in the PR; it never creates or deletes.
+- **Capped** — a single edit can't exceed `MAX_FIX_SPAN` lines, and a run can't exceed `MAX_FIX_LINES` total.
+- **One commit, pushed only by `finish`** — `push_safe_fix` merely *stages* edits; nothing lands until `finish` flushes them as a single commit. A crash or a blown step budget writes **zero** code.
+- **Dropped if the head moved** — `finish` re-reads the head sha and, if the branch changed mid-run, discards the staged fixes rather than force-writing a stale one. The comment still posts.
+
+```mermaid
+sequenceDiagram
+    participant Ag as Agent
+    participant T as push_safe_fix
+    participant F as finish
+    participant GH as GitHub (Git Data API)
+    Ag->>T: stage edit (path, lines, text)
+    T->>T: guard: in-diff? in bounds? under caps? no overlap?
+    T-->>Ag: "staged" (nothing pushed yet)
+    Ag->>F: finish(verdict)
+    F->>GH: re-read head sha
+    alt head unchanged
+        F->>GH: blobs → tree → commit → update ref
+        GH-->>F: one clean commit
+    else head moved mid-run
+        F-->>Ag: drop staged fixes; comment still stands
+    end
+```
+
+A blocked tool call returns an **error string** the agent reads and adapts to (e.g. "that file isn't in the diff") — it never crashes the run. The agent stays fully autonomous while a repo-damaging action stays impossible to execute.
+
+> Fixes are the deliberately conservative part of v1: they're capped, in-diff, and only pushed when the change is obviously safe. Sharper, verification-backed editing is the next release — the roadmap is in [`docs/SPEC-future.md`](docs/SPEC-future.md).
+
+## Staying reachable
+
+So how do the two halves — a GitHub App and a container on some machine — actually connect? That was the interesting plumbing problem.
+
+**FastAPI** exposes the surface GitHub talks to (`/webhook` + `/health`). **Uvicorn** serves that app continuously, like a small always-on server. And **ngrok** bridges the gap: it gives GitHub a stable public URL that forwards into the container without opening a single port or needing a public IP.
+
+The upshot is that MendBot can run **anywhere** — your laptop, an EC2 box, a Docker container — and still react to your PRs, as long as the ngrok bridge is up. Moving between those is a config change, not a code change: the same image serves every stage.
+
+```mermaid
+flowchart LR
+    L["Laptop<br/>uvicorn + ngrok"] --> D["Docker Compose<br/>on your laptop"] --> V["Docker Compose<br/>on an always-on VPS"]
+```
+
+## Scope of the work
+
+The design principle throughout was **wrap, don't reimplement** — keep the custom layer thin and let the framework own the hard part (the loop). Roughly two-thirds of the running code is framework:
+
+| The frameworks own | I wrote |
+|---|---|
+| The reason → act → observe loop, tool dispatch, and the step budget (**LangGraph `create_agent`**) | The **5 tools + their guards** — the agent's hands, and where all safety lives |
+| The typed tool-calling surface and model binding (**LangChain `@tool` + `ChatOllama.bind_tools`**) | The **webhook** — HMAC verify, event rules, the `202` + `BackgroundTask` handoff |
+| | The **GitHub App** auth (JWT → installation token) and the single-commit Git Data API push |
+| | The **system prompt** — the goal, the roast persona, and the judgment policy |
+
+## The stack
+
+| Layer | Tool | Why |
+|---|---|---|
+| Agent loop | **LangGraph** `create_agent` (ReAct) | Free-form reason → act → observe; no hand-rolled control flow |
+| Tools | **LangChain** `@tool` | Typed tool-calling surface, bound per run |
+| Model | **Ollama Cloud** `glm-5.2:cloud`, `temperature=0` | Hosted, strong tool-calling; steadier, reproducible reviews |
+| Web service | **FastAPI + uvicorn** | Async webhook intake; `BackgroundTask` for the slow agent |
+| GitHub I/O | **httpx + PyJWT** (RS256) | App JWT → installation token; raw REST + Git Data API |
+| Config | **pydantic-settings** (`.env`) | Every secret and knob is env-driven; nothing in code |
+| Packaging | **uv + Docker** (`python:3.12-slim`) | One reproducible image for every deploy stage |
+| Ingress | **ngrok** (reserved static domain) | Stable public webhook URL without exposing a host |
 
 ## Setup
 
@@ -133,35 +221,32 @@ your App → **Advanced → Recent Deliveries**, with the response code and a
 
 ---
 
-The sections below are for **local development** on the code itself (not required
-to run MendBot).
+The sections below are for **local development** on the code itself — none of it is required to run MendBot.
 
-## The gating check
+## Local development
 
-Before trusting the agent, verify the model reliably emits tool calls (needs deps
-installed locally: `uv sync --extra dev`).
+### The gating check
+
+An agent is only as good as the model's tool-calling, so that's verified first (needs the dev deps: `uv sync --extra dev`):
 
 ```bash
 uv run python scripts/probe_toolcalling.py
 ```
 
-It prints `PASS` only if `glm-5.2:cloud` emits a correct `tool_call` on the first
-turn and completes a get→act observation loop.
+It prints `PASS` only if `glm-5.2:cloud` emits a correct `tool_call` on the first turn and completes a get→act observation loop.
 
-## Run the server locally (dev only)
+### Run the server locally
 
-For iterating on the code without Docker, you can run the ASGI server directly
-and put any tunnel in front of port 8000:
+To iterate on the code without Docker, run the ASGI server directly and put a tunnel in front of port 8000:
 
 ```bash
 uv run uvicorn app.main:app --port 8000
 ngrok http 8000   # in another terminal
 ```
 
-This is a development convenience only — production is `docker compose up` (see
-[Setup](#setup)).
+This is a dev convenience only — production is `docker compose up` (see [Setup](#setup)).
 
-## Test a PR without a webhook
+### Test a PR without a webhook
 
 ```bash
 uv run python scripts/verify_agent_live.py <owner/repo> <pr_number> <installation_id>
@@ -173,41 +258,65 @@ Or send a signed synthetic webhook to a running local instance:
 uv run python scripts/send_test_webhook.py <owner/repo> <pr_number> <installation_id> [url]
 ```
 
-## Tests
+### Tests
 
 ```bash
 uv run pytest
 ```
 
-Covers: `/webhook` HMAC + event rules (401 / 400 / 202 / ignored), the
-`push_safe_fix` / `get_file` guards (out-of-diff, out-of-range, over-span,
-over-cap, overlap, head-moved), and a stubbed-model agent loop (one comment, one
-commit, ends on `finish`; recursion-limit and crash fallbacks leave zero writes).
+Covers the `/webhook` HMAC + event rules (`401` / `400` / `202` / ignored), the tool guards (out-of-diff, out-of-range, over-span, over-cap, overlap, head-moved), GitHub I/O (token caching, URL building), and a stubbed-model agent loop (one comment, one commit, ends on `finish`; recursion-limit and crash fallbacks leave zero writes).
 
-## How it works (one line per piece)
+## Project layout
 
-- **Webhook** (`main.py`) verifies HMAC, applies event rules (skip drafts, skip
-  bots, act on `opened`/`synchronize`), and launches the agent in a
-  `BackgroundTask` so it returns `202` immediately.
-- **Agent** (`agent.py`) is a `create_agent` ReAct loop: reason → call a tool →
-  observe → reason, until `finish` or the step cap.
-- **Tools** (`tools.py`) are the agent's hands. Guards return error strings the
-  agent adapts to — they never crash the run.
-- **Single commit** — `push_safe_fix` only *stages* edits; `finish` re-checks
-  the head sha and, if unchanged, pushes blobs→tree→commit→update-ref as one
-  `🤖 MendBot: safe fixes` commit on the head branch. If the head moved, fixes
-  are dropped and the review comment still stands.
+```
+app/
+  main.py        # FastAPI /webhook + /health, HMAC verify, event rules, BackgroundTask
+  agent.py       # create_agent + system prompt + run_agent(payload)
+  tools.py       # 5 @tool funcs + guards (get_pr_diff/get_file/post_review/push_safe_fix/finish)
+  run_state.py   # per-run context the tools share + apply_edits
+  github_app.py  # GitHub App auth (JWT → install token) + raw I/O + single-commit push
+  llm.py         # ChatOllama bound to Ollama Cloud
+  models.py      # Edit / verdict types
+  config.py      # env config (pydantic-settings)
+scripts/
+  probe_toolcalling.py   # gating check: does the model emit tool calls?
+  verify_agent_live.py   # run a live review against a real PR (no webhook)
+  send_test_webhook.py   # send a signed synthetic webhook to a local instance
+tests/                    # webhook/HMAC + tool guards + GitHub I/O + stubbed agent loop
+```
 
-## Config
+## Configuration
+
+Everything is env-driven; set it in `.env` (git-ignored). `.env.example` is the self-documenting template.
 
 | Var | What |
 |---|---|
 | `GITHUB_APP_ID` | GitHub App ID |
-| `GITHUB_APP_PRIVATE_KEY` | App PEM (literal `\n` or real newlines) |
+| `GITHUB_APP_PRIVATE_KEY` | App PEM (single-line, `\n`-escaped for Docker) |
 | `GITHUB_WEBHOOK_SECRET` | Webhook HMAC secret |
+| `BOT_LOGIN` | MendBot's bot login (loop guard) |
 | `OLLAMA_API_KEY` | Ollama Cloud key |
 | `OLLAMA_BASE_URL` | Ollama Cloud endpoint (e.g. `https://api.ollama.com`) |
 | `OLLAMA_MODEL` | Model (default `glm-5.2:cloud`) |
 | `MAX_FIX_LINES` / `MAX_FIX_SPAN` | Run / per-edit line caps (default 200 / 50) |
 | `AGENT_RECURSION_LIMIT` | Step budget (default 40) |
-| `BOT_LOGIN` | MendBot's bot login (loop guard) |
+| `NGROK_AUTHTOKEN` / `NGROK_DOMAIN` | Tunnel auth + stable domain (Docker) |
+
+## Design principles
+
+A few deliberate choices shaped how this was built:
+
+- **Free agent, strict tools** — autonomy is the product; safety lives in the tool guards, not in the prompt.
+- **Let the framework own the loop** — using `create_agent` instead of hand-rolling reason→act→observe is the point, not a shortcut.
+- **Only `finish` writes** — a single choke point makes "no crash can commit code" trivially true.
+- **One clean commit** — many staged edits collapse into a single revertable commit via the Git Data API.
+- **Re-check the head before writing** — never clobber work pushed during the run.
+- **Stateless, no datastore** — GitHub is the source of truth; each event is self-contained, so there's nothing to migrate, back up, or corrupt.
+- **A comment, not a merge gate** — the verdict is recorded *in* the review comment, a smaller social contract than a formal blocking review.
+- **One image, every stage** — laptop → Compose → VPS is a config change, never a rebuild.
+
+Full "why X over Y" rationale is in [`docs/SPEC.md`](docs/SPEC.md).
+
+---
+
+*A personal learning project built with [LangChain](https://www.langchain.com/), [LangGraph](https://langchain-ai.github.io/langgraph/), [FastAPI](https://fastapi.tiangolo.com/), and [Ollama Cloud](https://ollama.com/cloud). Not production software.*

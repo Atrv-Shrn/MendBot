@@ -1,0 +1,36 @@
+# Always-on MendBot: the app + an ngrok tunnel for a public webhook URL.
+# Point GitHub's webhook at https://<your-ngrok-domain>/webhook.
+# Secrets (incl. NGROK_AUTHTOKEN / NGROK_DOMAIN) live in .env — see .env.example.
+services:
+  mendbot:
+    build: .
+    env_file:
+      - .env
+    # No published host port: the ngrok tunnel is the only ingress.
+    # ngrok reaches this container as http://mendbot:8000 over the internal
+    # network. (Add `ports: ["8000:8000"]` if you want local access too.)
+    expose:
+      - "8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  ngrok:
+    image: ngrok/ngrok:latest
+    # Forward the public tunnel to the app container. --url pins the tunnel to
+    # your reserved static domain so the webhook URL never changes on restart.
+    command: http mendbot:8000 --url=${NGROK_DOMAIN}
+    environment:
+      # Your ngrok account authtoken (dashboard.ngrok.com -> Your Authtoken).
+      - NGROK_AUTHTOKEN=${NGROK_AUTHTOKEN}
+    ports:
+      # ngrok's local inspection UI — open http://localhost:4040 to watch
+      # incoming webhook requests live (handy while testing).
+      - "4040:4040"
+    depends_on:
+      mendbot:
+        condition: service_healthy
+    restart: unless-stopped

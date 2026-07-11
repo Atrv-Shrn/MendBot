@@ -1,10 +1,10 @@
 # 🩹 MendBot
 
-**A self-hosted GitHub App that reviews your pull requests as an autonomous agent — and pushes safe fixes when it finds them.**
+**A self-hosted GitHub App that reviews your pull requests as an autonomous agent and pushes safe fixes when it finds them.**
 
-> On a PR event, MendBot is handed the PR and a toolbox and **decides its own course of action** — read the diff, pull more file context, roast the code, push a fix, render a verdict. The **agent is free**; the **tools are strict**.
+> On a PR event, MendBot is handed the PR and a toolbox and **decides its own course of action** read the diff, pull more file context, roast the code, push a fix, render a verdict. The **agent is free**; the **tools are strict**.
 
-I built MendBot to explore and learn **LangChain** and **LangGraph** end to end. I kept the project mostly *that pair*: the reasoning loop is LangGraph's `create_agent`, the tools and model binding are LangChain, and the code I wrote sits around those seams. The point was to see the frameworks doing what they're actually *for* — a loop over tools that the model drives — rather than a wrapper around a single model call. It's a personal learning project, not production software, but every design decision is deliberate and documented in [`docs/SPEC.md`](docs/SPEC.md).
+I built MendBot to explore and learn **LangChain** and **LangGraph** end to end. I kept the project mostly *that pair*: the reasoning loop is LangGraph's `create_agent`, the tools and model binding are LangChain, and the code I wrote sits around those seams. The point was to see the frameworks doing what they're actually *for*, a loop over tools that the model drives rather than a wrapper around a single model call. It's a personal learning project, not production software, but every design decision is deliberate.
 
 ## What it does
 
@@ -14,7 +14,7 @@ Open (or update) a pull request on a repo MendBot is installed on, and within a 
 2. **Reviews and roasts it** — one comment with a summary, findings, and a `approve` / `comment` / `changes` verdict.
 3. **Pushes a safe fix** — *only* when it spots something obviously safe and localized. Many small edits collapse into **one clean commit** on the PR's head branch. When nothing warrants a fix, it just comments.
 
-There is no fixed `fetch → review → fix → comment` pipeline. MendBot *decides* whether and when to do each of these — a **ReAct-style loop**, not an n8n-style workflow where the model fills one slot. That autonomy is the whole point of the project.
+There is no fixed `fetch → review → fix → comment` pipeline. MendBot *decides* whether and when to do each of these, a **ReAct-style loop**, not an n8n-style workflow where the model fills one slot. That autonomy is the whole point of the project.
 
 ## How it fits together
 
@@ -33,6 +33,19 @@ flowchart LR
 ```
 
 The key handoff is **fast-in, slow-out**: `/webhook` verifies the signature and returns `202` in milliseconds, then the slow, bursty agent runs in a FastAPI `BackgroundTask`. GitHub's short webhook budget never waits on the model. Inbound webhooks arrive through ngrok; outbound API calls go straight to `api.github.com` and don't pass back through the tunnel.
+
+## Staying reachable
+
+So how do the two halves, a GitHub App and a container on some machine actually connect? That was the interesting plumbing problem.
+
+**FastAPI** exposes the surface GitHub talks to (`/webhook` + `/health`). **Uvicorn** serves that app continuously, like a small always-on server. And **ngrok** bridges the gap: it gives GitHub a stable public URL that forwards into the container without opening a single port or needing a public IP.
+
+The upshot is that MendBot can run **anywhere**. your laptop, an EC2 box, a Docker container, and still react to your PRs, as long as the ngrok bridge is up. Moving between those is a config change, not a code change: the same image serves every stage.
+
+```mermaid
+flowchart LR
+    L["Laptop<br/>uvicorn + ngrok"] --> D["Docker Compose<br/>on your laptop"] --> V["Docker Compose<br/>on an always-on VPS"]
+```
 
 ## An agent, not an automation
 
@@ -85,24 +98,11 @@ sequenceDiagram
 
 A blocked tool call returns an **error string** the agent reads and adapts to (e.g. "that file isn't in the diff") — it never crashes the run. The agent stays fully autonomous while a repo-damaging action stays impossible to execute.
 
-> Fixes are the deliberately conservative part of v1: they're capped, in-diff, and only pushed when the change is obviously safe. Sharper, verification-backed editing is the next release — the roadmap is in [`docs/SPEC-future.md`](docs/SPEC-future.md).
-
-## Staying reachable
-
-So how do the two halves — a GitHub App and a container on some machine — actually connect? That was the interesting plumbing problem.
-
-**FastAPI** exposes the surface GitHub talks to (`/webhook` + `/health`). **Uvicorn** serves that app continuously, like a small always-on server. And **ngrok** bridges the gap: it gives GitHub a stable public URL that forwards into the container without opening a single port or needing a public IP.
-
-The upshot is that MendBot can run **anywhere** — your laptop, an EC2 box, a Docker container — and still react to your PRs, as long as the ngrok bridge is up. Moving between those is a config change, not a code change: the same image serves every stage.
-
-```mermaid
-flowchart LR
-    L["Laptop<br/>uvicorn + ngrok"] --> D["Docker Compose<br/>on your laptop"] --> V["Docker Compose<br/>on an always-on VPS"]
-```
+> Fixes are the deliberately conservative part of v1: they're capped, in-diff, and only pushed when the change is obviously safe. Sharper, verification-backed editing is the next release.
 
 ## Scope of the work
 
-The design principle throughout was **wrap, don't reimplement** — keep the custom layer thin and let the framework own the hard part (the loop). Roughly two-thirds of the running code is framework:
+The design principle throughout was **wrap, don't reimplement**, keep the custom layer thin and let the framework own the hard part (the loop). Roughly two-thirds of the running code is LangGraph + LangChain framework:
 
 | The frameworks own | I wrote |
 |---|---|
@@ -218,53 +218,6 @@ If nothing happens, check: the App's **Webhook URL** is exactly
 PR isn't a draft (drafts are skipped). GitHub also records every delivery under
 your App → **Advanced → Recent Deliveries**, with the response code and a
 **Redeliver** button — the fastest way to debug.
-
----
-
-The sections below are for **local development** on the code itself — none of it is required to run MendBot.
-
-## Local development
-
-### The gating check
-
-An agent is only as good as the model's tool-calling, so that's verified first (needs the dev deps: `uv sync --extra dev`):
-
-```bash
-uv run python scripts/probe_toolcalling.py
-```
-
-It prints `PASS` only if `glm-5.2:cloud` emits a correct `tool_call` on the first turn and completes a get→act observation loop.
-
-### Run the server locally
-
-To iterate on the code without Docker, run the ASGI server directly and put a tunnel in front of port 8000:
-
-```bash
-uv run uvicorn app.main:app --port 8000
-ngrok http 8000   # in another terminal
-```
-
-This is a dev convenience only — production is `docker compose up` (see [Setup](#setup)).
-
-### Test a PR without a webhook
-
-```bash
-uv run python scripts/verify_agent_live.py <owner/repo> <pr_number> <installation_id>
-```
-
-Or send a signed synthetic webhook to a running local instance:
-
-```bash
-uv run python scripts/send_test_webhook.py <owner/repo> <pr_number> <installation_id> [url]
-```
-
-### Tests
-
-```bash
-uv run pytest
-```
-
-Covers the `/webhook` HMAC + event rules (`401` / `400` / `202` / ignored), the tool guards (out-of-diff, out-of-range, over-span, over-cap, overlap, head-moved), GitHub I/O (token caching, URL building), and a stubbed-model agent loop (one comment, one commit, ends on `finish`; recursion-limit and crash fallbacks leave zero writes).
 
 ## Project layout
 

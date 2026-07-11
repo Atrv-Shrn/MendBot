@@ -2,7 +2,7 @@
 
 **A self-hosted GitHub App that reviews your pull requests as an autonomous agent and pushes safe fixes when it finds them.**
 
-> On a PR event, MendBot is handed the PR and a toolbox and **decides its own course of action** read the diff, pull more file context, roast the code, push a fix, render a verdict. The **agent is free**; the **tools are strict**.
+> On a PR event, MendBot is handed the PR and a toolbox and **decides its own course of action**: read the diff, pull more file context, roast the code, push a fix, render a verdict. The **agent is free**; the **tools are strict**.
 
 I built MendBot to explore and learn **LangChain** and **LangGraph** end to end. I kept the project mostly *that pair*: the reasoning loop is LangGraph's `create_agent`, the tools and model binding are LangChain, and the code I wrote sits around those seams. The point was to see the frameworks doing what they're actually *for*, a loop over tools that the model drives rather than a wrapper around a single model call. It's a personal learning project, not production software, but every design decision is deliberate.
 
@@ -10,9 +10,9 @@ I built MendBot to explore and learn **LangChain** and **LangGraph** end to end.
 
 Open (or update) a pull request on a repo MendBot is installed on, and within a few seconds it:
 
-1. **Reads the diff** — and pulls the full text of files it needs more context on.
-2. **Reviews and roasts it** — one comment with a summary, findings, and a `approve` / `comment` / `changes` verdict.
-3. **Pushes a safe fix** — *only* when it spots something obviously safe and localized. Many small edits collapse into **one clean commit** on the PR's head branch. When nothing warrants a fix, it just comments.
+1. **Reads the diff** and pulls the full text of files it needs more context on.
+2. **Reviews and roasts it**: one comment with a summary, findings, and an `approve` / `comment` / `changes` verdict.
+3. **Pushes a safe fix**: *only* when it spots something obviously safe and localized. Many small edits collapse into **one clean commit** on the PR's head branch. When nothing warrants a fix, it just comments.
 
 There is no fixed `fetch → review → fix → comment` pipeline. MendBot *decides* whether and when to do each of these, a **ReAct-style loop**, not an n8n-style workflow where the model fills one slot. That autonomy is the whole point of the project.
 
@@ -36,11 +36,11 @@ The key handoff is **fast-in, slow-out**: `/webhook` verifies the signature and 
 
 ## Staying reachable
 
-So how do the two halves, a GitHub App and a container on some machine actually connect? That was the interesting plumbing problem.
+So how do the two halves, a GitHub App and a container on some machine, actually connect? That was the interesting plumbing problem.
 
 **FastAPI** exposes the surface GitHub talks to (`/webhook` + `/health`). **Uvicorn** serves that app continuously, like a small always-on server. And **ngrok** bridges the gap: it gives GitHub a stable public URL that forwards into the container without opening a single port or needing a public IP.
 
-The upshot is that MendBot can run **anywhere**. your laptop, an EC2 box, a Docker container, and still react to your PRs, as long as the ngrok bridge is up. Moving between those is a config change, not a code change: the same image serves every stage.
+The upshot is that MendBot can run **anywhere** (your laptop, an EC2 box, a Docker container) and still react to your PRs, as long as the ngrok bridge is up. Moving between those is a config change, not a code change: the same image serves every stage.
 
 ```mermaid
 flowchart LR
@@ -49,7 +49,7 @@ flowchart LR
 
 ## An agent, not an automation
 
-MendBot runs **one agent per PR event**. Its goal is "review this PR well," and it loops — **reason → call a tool → observe the result → reason again** — until it calls `finish` or hits the step cap. There's no hardcoded order: a run might read a file *before* judging, fix *then* re-read, or just comment and stop.
+MendBot runs **one agent per PR event**. Its goal is "review this PR well," and it loops (**reason → call a tool → observe the result → reason again**) until it calls `finish` or hits the step cap. There's no hardcoded order: a run might read a file *before* judging, fix *then* re-read, or just comment and stop.
 
 ```mermaid
 flowchart TB
@@ -65,24 +65,24 @@ flowchart TB
     F --> LLM
 ```
 
-The loop itself is LangGraph's `create_agent`; I don't hand-roll the control flow. What I supply is the **system prompt** (the goal, the roast persona, the judgment policy — prefer commenting over fixing when unsure) and the tools it's allowed to call.
+The loop itself is LangGraph's `create_agent`; I don't hand-roll the control flow. What I supply is the **system prompt** (the goal, the roast persona, the judgment policy: prefer commenting over fixing when unsure) and the tools it's allowed to call.
 
 ## The safety model
 
-Giving a bot commit access to strangers' branches only works if it *cannot* do damage, no matter how it reasons. So autonomy is over *choice of action*, never over *what an action is allowed to do* — every dangerous capability is gated inside the tool body:
+Giving a bot commit access to strangers' branches only works if it *cannot* do damage, no matter how it reasons. So autonomy is over *choice of action*, never over *what an action is allowed to do*. Every dangerous capability is gated inside the tool body:
 
-- **Head branch only** — never a base or protected branch.
-- **In-diff files only** — the fix tool edits files already in the PR; it never creates or deletes.
-- **Capped** — a single edit can't exceed `MAX_FIX_SPAN` lines, and a run can't exceed `MAX_FIX_LINES` total.
-- **One commit, pushed only by `finish`** — `push_safe_fix` merely *stages* edits; nothing lands until `finish` flushes them as a single commit. A crash or a blown step budget writes **zero** code.
-- **Dropped if the head moved** — `finish` re-reads the head sha and, if the branch changed mid-run, discards the staged fixes rather than force-writing a stale one. The comment still posts.
+- **Head branch only**: never a base or protected branch.
+- **In-diff files only**: the fix tool edits files already in the PR; it never creates or deletes.
+- **Capped**: a single edit can't exceed `MAX_FIX_SPAN` lines, and a run can't exceed `MAX_FIX_LINES` total.
+- **One commit, pushed only by `finish`**: `push_safe_fix` merely *stages* edits; nothing lands until `finish` flushes them as a single commit. A crash or a blown step budget writes **zero** code.
+- **Dropped if the head moved**: `finish` re-reads the head sha and, if the branch changed mid-run, discards the staged fixes rather than force-writing a stale one. The comment still posts.
 
 ```mermaid
 sequenceDiagram
     participant Ag as Agent
     participant T as push_safe_fix
     participant F as finish
-    participant GH as GitHub (Git Data API)
+    participant GH as GitHub
     Ag->>T: stage edit (path, lines, text)
     T->>T: guard: in-diff? in bounds? under caps? no overlap?
     T-->>Ag: "staged" (nothing pushed yet)
@@ -96,20 +96,20 @@ sequenceDiagram
     end
 ```
 
-A blocked tool call returns an **error string** the agent reads and adapts to (e.g. "that file isn't in the diff") — it never crashes the run. The agent stays fully autonomous while a repo-damaging action stays impossible to execute.
+A blocked tool call returns an **error string** the agent reads and adapts to (e.g. "that file isn't in the diff"). It never crashes the run. The agent stays fully autonomous while a repo-damaging action stays impossible to execute.
 
 > Fixes are the deliberately conservative part of v1: they're capped, in-diff, and only pushed when the change is obviously safe. Sharper, verification-backed editing is the next release.
 
 ## Scope of the work
 
-The design principle throughout was **wrap, don't reimplement**, keep the custom layer thin and let the framework own the hard part (the loop). Roughly two-thirds of the running code is LangGraph + LangChain framework:
+The design principle throughout was **wrap, don't reimplement**: keep the custom layer thin and let the framework own the hard part (the loop). Roughly two-thirds of the running code is LangGraph + LangChain framework:
 
 | The frameworks own | I wrote |
 |---|---|
-| The reason → act → observe loop, tool dispatch, and the step budget (**LangGraph `create_agent`**) | The **5 tools + their guards** — the agent's hands, and where all safety lives |
-| The typed tool-calling surface and model binding (**LangChain `@tool` + `ChatOllama.bind_tools`**) | The **webhook** — HMAC verify, event rules, the `202` + `BackgroundTask` handoff |
+| The reason → act → observe loop, tool dispatch, and the step budget (**LangGraph `create_agent`**) | The **5 tools + their guards**: the agent's hands, and where all safety lives |
+| The typed tool-calling surface and model binding (**LangChain `@tool` + `ChatOllama.bind_tools`**) | The **webhook**: HMAC verify, event rules, the `202` + `BackgroundTask` handoff |
 | | The **GitHub App** auth (JWT → installation token) and the single-commit Git Data API push |
-| | The **system prompt** — the goal, the roast persona, and the judgment policy |
+| | The **system prompt**: the goal, the roast persona, and the judgment policy |
 
 ## The stack
 
@@ -259,14 +259,14 @@ Everything is env-driven; set it in `.env` (git-ignored). `.env.example` is the 
 
 A few deliberate choices shaped how this was built:
 
-- **Free agent, strict tools** — autonomy is the product; safety lives in the tool guards, not in the prompt.
-- **Let the framework own the loop** — using `create_agent` instead of hand-rolling reason→act→observe is the point, not a shortcut.
-- **Only `finish` writes** — a single choke point makes "no crash can commit code" trivially true.
-- **One clean commit** — many staged edits collapse into a single revertable commit via the Git Data API.
-- **Re-check the head before writing** — never clobber work pushed during the run.
-- **Stateless, no datastore** — GitHub is the source of truth; each event is self-contained, so there's nothing to migrate, back up, or corrupt.
-- **A comment, not a merge gate** — the verdict is recorded *in* the review comment, a smaller social contract than a formal blocking review.
-- **One image, every stage** — laptop → Compose → VPS is a config change, never a rebuild.
+- **Free agent, strict tools**: autonomy is the product; safety lives in the tool guards, not in the prompt.
+- **Let the framework own the loop**: using `create_agent` instead of hand-rolling reason→act→observe is the point, not a shortcut.
+- **Only `finish` writes**: a single choke point makes "no crash can commit code" trivially true.
+- **One clean commit**: many staged edits collapse into a single revertable commit via the Git Data API.
+- **Re-check the head before writing**: never clobber work pushed during the run.
+- **Stateless, no datastore**: GitHub is the source of truth; each event is self-contained, so there's nothing to migrate, back up, or corrupt.
+- **A comment, not a merge gate**: the verdict is recorded *in* the review comment, a smaller social contract than a formal blocking review.
+- **One image, every stage**: laptop → Compose → VPS is a config change, never a rebuild.
 
 Full "why X over Y" rationale is in [`docs/SPEC.md`](docs/SPEC.md).
 

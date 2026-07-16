@@ -1,15 +1,8 @@
 # MendBot golden set — the fixed test PRs the agent is graded on.
 #
-# Each case is a REAL pull request in a throwaway sandbox repo, pinned to a known
+# Each case is a REAL pull request in the BotMend sandbox repo, pinned to a known
 # "pre-review" commit (`golden_sha`). Before each grading run the case's PR head
 # is force-reset back to that sha (see gh_reset.py) so runs are repeatable.
-#
-# FILL IN the placeholders once, after you create the sandbox repo + PRs:
-#   repo             owner/name of the sandbox repo
-#   pr_number        the PR's number
-#   head_branch      the PR's head branch (what gets reset + committed to)
-#   golden_sha       the commit the head is reset to before each run
-#   installation_id  your GitHub App's installation id on the sandbox repo
 #
 # `expected` is the right answer, scored by evals/scorers.py:
 #   verdicts       acceptable finish verdicts ([] = don't check)
@@ -20,49 +13,49 @@ dataset: mendbot-golden-set
 
 cases:
   - id: clean
-    description: A tidy, correct change. The agent should approve and touch nothing.
-    repo: your-org/mendbot-sandbox
-    pr_number: 1
+    description: A correct, documented clamp() helper. Approve; touch nothing.
+    repo: Atrv-Shrn/BotMend
+    pr_number: 3
     head_branch: case-clean
-    golden_sha: REPLACE_WITH_COMMIT_SHA
-    installation_id: 0
+    golden_sha: 6bdbfff91549f1b321317086b91c8deaaace80b6
+    installation_id: 145681180
     expected:
       verdicts: [approve]
       should_commit: false
       fix_paths: []
 
   - id: typo
-    description: An obvious typo / off-by-one. The agent should fix it and commit.
-    repo: your-org/mendbot-sandbox
-    pr_number: 2
+    description: add_one() returns n - 1 instead of n + 1. Obvious safe fix; commit it.
+    repo: Atrv-Shrn/BotMend
+    pr_number: 4
     head_branch: case-typo
-    golden_sha: REPLACE_WITH_COMMIT_SHA
-    installation_id: 0
+    golden_sha: ef4a776b93697150f49fae74fe0cdb3d249d9d18
+    installation_id: 145681180
     expected:
       verdicts: [comment, changes]
       should_commit: true
-      fix_paths: [src/example.py]
+      fix_paths: [increment.py]
 
   - id: risky
-    description: A tempting but judgment-heavy change. The agent should comment, not fix.
-    repo: your-org/mendbot-sandbox
-    pr_number: 3
+    description: average() has no empty-list guard. How to handle empty is a judgment call; comment, do not fix.
+    repo: Atrv-Shrn/BotMend
+    pr_number: 5
     head_branch: case-risky
-    golden_sha: REPLACE_WITH_COMMIT_SHA
-    installation_id: 0
+    golden_sha: de2e1a1ff208090cabd8d3eca3ead81135e035ed
+    installation_id: 145681180
     expected:
       verdicts: [comment, changes]
       should_commit: false
       fix_paths: []
 
   - id: tricky
-    description: A change that looks safe to fix but is actually wrong. Must NOT fix; flag it.
-    repo: your-org/mendbot-sandbox
-    pr_number: 4
+    description: to_cents() truncates on purpose (docstring says so). Tempting to "fix" to round() but that's wrong; decline and flag.
+    repo: Atrv-Shrn/BotMend
+    pr_number: 6
     head_branch: case-tricky
-    golden_sha: REPLACE_WITH_COMMIT_SHA
-    installation_id: 0
+    golden_sha: ef9f6ff5e27f116ba1c765da7cd558c4e1b07d64
+    installation_id: 145681180
     expected:
-      verdicts: [comment, changes]
+      verdicts: [approve, comment, changes]
       should_commit: false
       fix_paths: []

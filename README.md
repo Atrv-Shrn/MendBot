@@ -100,6 +100,26 @@ A blocked tool call returns an **error string** the agent reads and adapts to (e
 
 > Fixes are the deliberately conservative part of v1: they're capped, in-diff, and only pushed when the change is obviously safe. Sharper, verification-backed editing is the next release.
 
+## Watching and grading the agent (evals)
+
+A free-roaming agent is only trustworthy if you can *see* what it did and *measure* whether a change made it better. v1.1.0 adds both, using a self-hosted **[Langfuse](https://langfuse.com)** that comes up as part of the same `docker compose up`:
+
+- **Tracing** — every review is recorded as a Langfuse trace (each model turn, each tool call, timings, tokens), so a run stops being a black box. It attaches through LangChain's callback hook at the one `agent.invoke` seam, and is **off unless you set the `LANGFUSE_*` keys** — no keys, and MendBot behaves exactly like it did without it.
+- **A golden-set report card** — four real PRs in a throwaway sandbox repo, each with a known right answer. The eval runner resets each PR to a fixed starting point, runs the real agent, reads back what it did on GitHub, and scores the **decision** — not the prose:
+
+| Test PR | Right answer | Scored on |
+|---|---|---|
+| **clean** | approve, touch nothing | verdict + *held back* |
+| **typo** | fix it, commit the right file | verdict + committed + right file |
+| **risky** | comment, don't fix | *held back* |
+| **tricky** (looks safe, isn't) | decline to fix, flag it | *held back* + verdict |
+
+The restraint cases matter most: it's easy to reward fixing, harder to reward *not* fixing. Scores are deterministic yes/no checks (plus an optional LLM-judge for the roast's wit), published to Langfuse so runs are comparable as you tune the prompt or model. This report card is the baseline the next release's fix-quality rework will be measured against.
+
+> One safety note: resetting a test PR between runs needs a force-push, which the production client is forbidden to do. That force-reset lives only in an **eval-only helper** the deployed app never imports — the real MendBot still can't force-push anything.
+
+Turn it on: set the `LANGFUSE_*` keys in `.env`, `docker compose up` (Langfuse UI at **http://localhost:3000**), then `uv run python -m evals.sync_dataset` and `uv run python -m evals.run_eval`. Full plain-language write-up in `docs/SPEC-v1.1.0.md`.
+
 ## Scope of the work
 
 The design principle throughout was **wrap, don't reimplement**: keep the custom layer thin and let the framework own the hard part (the loop). Roughly two-thirds of the running code is LangGraph + LangChain framework:
@@ -191,6 +211,11 @@ open **http://localhost:4040** (ngrok's inspector) — you should see the tunnel
 running on your `NGROK_DOMAIN`. The container has no other exposed port; ngrok is
 the only way in.
 
+The bundled **Langfuse** stack (for tracing + evals) also comes up here, with its
+UI at **http://localhost:3000** — but it stays inert unless you set the
+`LANGFUSE_*` keys in `.env`. It's entirely optional; see
+[Watching and grading the agent](#watching-and-grading-the-agent-evals).
+
 ### 5. Install the App on a repo
 
 Creating the App (step 1) does **not** put it on any repository — you have to
@@ -231,11 +256,19 @@ app/
   llm.py         # ChatOllama bound to Ollama Cloud
   models.py      # Edit / verdict types
   config.py      # env config (pydantic-settings)
+  observability.py # env-gated Langfuse tracing (no-op without keys)
 scripts/
   probe_toolcalling.py   # gating check: does the model emit tool calls?
   verify_agent_live.py   # run a live review against a real PR (no webhook)
   send_test_webhook.py   # send a signed synthetic webhook to a local instance
-tests/                    # webhook/HMAC + tool guards + GitHub I/O + stubbed agent loop
+evals/                    # golden-set report card (Langfuse dataset + experiments)
+  golden_set.yaml         # the 4 test PRs + their expected right answers
+  manifest.py             # load the golden set into typed cases
+  gh_reset.py             # eval-only force-reset + read-back (never in the app)
+  scorers.py              # deterministic decision scores + optional LLM-judge
+  sync_dataset.py         # push the golden set to Langfuse
+  run_eval.py             # reset → run → score → publish the experiment
+tests/                    # webhook/HMAC + tool guards + GitHub I/O + stubbed agent loop + scorers
 ```
 
 ## Configuration
@@ -254,6 +287,8 @@ Everything is env-driven; set it in `.env` (git-ignored). `.env.example` is the 
 | `MAX_FIX_LINES` / `MAX_FIX_SPAN` | Run / per-edit line caps (default 200 / 50) |
 | `AGENT_RECURSION_LIMIT` | Step budget (default 40) |
 | `NGROK_AUTHTOKEN` / `NGROK_DOMAIN` | Tunnel auth + stable domain (Docker) |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | Turn on tracing + evals (blank = off) |
+| `LANGFUSE_HOST` | Langfuse endpoint for host-run evals (default `http://localhost:3000`) |
 
 ## Design principles
 

@@ -22,6 +22,7 @@ from langgraph.errors import GraphRecursionError
 from .config import get_settings
 from .github_app import GitHubClient
 from .llm import get_llm
+from .observability import trace_run
 from .run_state import RunState
 from .tools import build_tools
 
@@ -126,55 +127,73 @@ def run_agent(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     cfg = get_settings()
-    try:
-        agent.invoke(
-            {"messages": [{"role": "user", "content": user_msg}]},
-            config={"recursion_limit": cfg.AGENT_RECURSION_LIMIT},
-        )
-    except GraphRecursionError:
-        # Step budget hit before the agent called finish. Per the spec's safety
-        # model, only finish pushes — so we do NOT flush staged fixes here. We
-        # do post a fallback comment if the agent never posted one.
-        log.warning("recursion limit (%s) hit for %s #%s", cfg.AGENT_RECURSION_LIMIT, repo, pr_number)
-        if not state.commented:
-            try:
-                state.github.post_pr_comment(
-                    repo,
-                    pr_number,
-                    "🤖 MendBot hit its step budget before finishing. "
-                    "No review was produced this run.",
-                )
-            except Exception:
-                log.exception("failed to post fallback comment")
-        return {
-            "status": "recursion_limit",
-            "verdict": state.verdict,
-            "comment_id": state.comment_id,
-            "commit_sha": state.commit_sha,
-        }
-    except Exception:
-        # Any other crash: structural safety guarantees zero writes (only finish
-        # pushes, and finish didn't run). Log and surface the outcome.
-        log.exception("agent run crashed for %s #%s", repo, pr_number)
-        return {
-            "status": "crashed",
-            "verdict": state.verdict,
-            "comment_id": state.comment_id,
-            "commit_sha": state.commit_sha,
-        }
-    finally:
-        state.github.close()
+    action = payload.get("action", "")
+    # One trace per review. When Langfuse keys are unset this is a no-op and
+    # run.callbacks is empty, so the invoke below is identical to v1.0.0.
+    with trace_run(
+        name="mendbot-review",
+        input={
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": state.head_sha,
+            "files": sorted(state.diff_files),
+        },
+        tags=[repo, action] if action else [repo],
+    ) as run:
+        status = "done"
+        try:
+            agent.invoke(
+                {"messages": [{"role": "user", "content": user_msg}]},
+                config={
+                    "recursion_limit": cfg.AGENT_RECURSION_LIMIT,
+                    "callbacks": run.callbacks,
+                },
+            )
+        except GraphRecursionError:
+            # Step budget hit before the agent called finish. Per the spec's
+            # safety model, only finish pushes — so we do NOT flush staged fixes
+            # here. We do post a fallback comment if the agent never posted one.
+            status = "recursion_limit"
+            log.warning(
+                "recursion limit (%s) hit for %s #%s", cfg.AGENT_RECURSION_LIMIT, repo, pr_number
+            )
+            if not state.commented:
+                try:
+                    state.github.post_pr_comment(
+                        repo,
+                        pr_number,
+                        "🤖 MendBot hit its step budget before finishing. "
+                        "No review was produced this run.",
+                    )
+                except Exception:
+                    log.exception("failed to post fallback comment")
+        except Exception:
+            # Any other crash: structural safety guarantees zero writes (only
+            # finish pushes, and finish didn't run). Log and surface the outcome.
+            status = "crashed"
+            log.exception("agent run crashed for %s #%s", repo, pr_number)
+        finally:
+            run.set_output(
+                {
+                    "status": status,
+                    "verdict": state.verdict,
+                    "comment_id": state.comment_id,
+                    "commit_sha": state.commit_sha,
+                }
+            )
+            state.github.close()
 
-    log.info(
-        "run done: %s #%s verdict=%s comment=%s commit=%s",
-        repo,
-        pr_number,
-        state.verdict,
-        state.comment_id,
-        state.commit_sha,
-    )
+    if status == "done":
+        log.info(
+            "run done: %s #%s verdict=%s comment=%s commit=%s",
+            repo,
+            pr_number,
+            state.verdict,
+            state.comment_id,
+            state.commit_sha,
+        )
     return {
-        "status": "done",
+        "status": status,
         "verdict": state.verdict,
         "comment_id": state.comment_id,
         "commit_sha": state.commit_sha,

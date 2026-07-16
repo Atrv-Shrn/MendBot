@@ -4,7 +4,9 @@
 
 > On a PR event, MendBot is handed the PR and a toolbox and **decides its own course of action**: read the diff, pull more file context, roast the code, push a fix, render a verdict. The **agent is free**; the **tools are strict**.
 
-I built MendBot to explore and learn **LangChain** and **LangGraph** end to end. I kept the project mostly *that pair*: the reasoning loop is LangGraph's `create_agent`, the tools and model binding are LangChain, and the code I wrote sits around those seams. The point was to see the frameworks doing what they're actually *for*, a loop over tools that the model drives rather than a wrapper around a single model call. It's a personal learning project, not production software, but every design decision is deliberate.
+I built MendBot to explore and learn **LangChain** and **LangGraph** end to end. I kept the project mostly *that pair*: the reasoning loop is LangGraph's `create_agent`, the tools and model binding are LangChain, and the code I wrote sits around those seams. The point was to see the frameworks doing what they're actually *for*, a loop over tools that the model drives rather than a wrapper around a single model call.
+
+A free-roaming agent is only worth trusting if you can **see what it did** and **measure whether a change made it better**. So MendBot doesn't stop at "it runs": every review is recorded as a trace, and the agent is graded against a fixed set of test PRs. **Observability and evals are core, not bolted on**: the same `docker compose up` brings up a self-hosted **Langfuse** alongside the app. It's a personal learning project, not production software, but every design decision is deliberate.
 
 ## What it does
 
@@ -30,9 +32,10 @@ flowchart LR
     AG -->|"tool calls"| T["5 guarded tools"]
     T -->|"outbound: direct HTTPS"| API["api.github.com"]
     AG -->|"review comment + verdict<br/>+ optional 1 fix commit"| API
+    AG -.->|"every step (traced)"| LF["Langfuse<br/>(self-hosted, same stack)"]
 ```
 
-The key handoff is **fast-in, slow-out**: `/webhook` verifies the signature and returns `202` in milliseconds, then the slow, bursty agent runs in a FastAPI `BackgroundTask`. GitHub's short webhook budget never waits on the model. Inbound webhooks arrive through ngrok; outbound API calls go straight to `api.github.com` and don't pass back through the tunnel.
+The key handoff is **fast-in, slow-out**: `/webhook` verifies the signature and returns `202` in milliseconds, then the slow, bursty agent runs in a FastAPI `BackgroundTask`. GitHub's short webhook budget never waits on the model. Inbound webhooks arrive through ngrok; outbound API calls go straight to `api.github.com` and don't pass back through the tunnel. Alongside all of it, every step of the run streams to **Langfuse** (dotted line) so nothing the agent does is invisible.
 
 ## Staying reachable
 
@@ -100,12 +103,26 @@ A blocked tool call returns an **error string** the agent reads and adapts to (e
 
 > Fixes are the deliberately conservative part of v1: they're capped, in-diff, and only pushed when the change is obviously safe. Sharper, verification-backed editing is the next release.
 
-## Watching and grading the agent (evals)
+## Observability and evals: watching and grading itself
 
-A free-roaming agent is only trustworthy if you can *see* what it did and *measure* whether a change made it better. v1.1.0 adds both, using a self-hosted **[Langfuse](https://langfuse.com)** that comes up as part of the same `docker compose up`:
+This is a first-class half of the project, not an afterthought. A self-hosted **Langfuse** comes up in the *same* `docker compose up` as the app (web + worker + Postgres + ClickHouse + Redis + object store), and gives MendBot two things it can't work without: a way to **see** every run, and a way to **grade** itself.
 
-- **Tracing** — every review is recorded as a Langfuse trace (each model turn, each tool call, timings, tokens), so a run stops being a black box. It attaches through LangChain's callback hook at the one `agent.invoke` seam, and is **off unless you set the `LANGFUSE_*` keys** — no keys, and MendBot behaves exactly like it did without it.
-- **A golden-set report card** — four real PRs in a throwaway sandbox repo, each with a known right answer. The eval runner resets each PR to a fixed starting point, runs the real agent, reads back what it did on GitHub, and scores the **decision** — not the prose:
+### Tracing: every run, recorded
+
+Each review is captured as a Langfuse trace: every model turn, every tool call, timings, token counts, and the final verdict/commit as the trace output. A run stops being a black box, and you can replay exactly what the agent thought and did.
+
+It hangs off the *one* `agent.invoke` seam via LangChain's callback hook, and is **fully env-gated**: with no `LANGFUSE_*` keys set, the code never even imports Langfuse and MendBot behaves bit-for-bit like it did without it. Turning it on is adding keys to `.env`, nothing else.
+
+### Evals: a golden-set report card
+
+Four real PRs in a sandbox repo, each with a known right answer. The runner **resets** each PR to a fixed starting point, runs the *real* agent live (traced), **reads back** what it actually did on GitHub, **scores the decision** (not the prose), and **publishes** the scored experiment to Langfuse so runs are comparable as you tune the prompt or model.
+
+```mermaid
+flowchart LR
+    G["golden PR<br/>(known answer)"] -->|"force-reset to golden sha"| R["real agent review<br/>(traced)"]
+    R -->|"read back from GitHub"| S["score the decision"]
+    S -->|"publish"| LF["Langfuse experiment<br/>(comparable across runs)"]
+```
 
 | Test PR | Right answer | Scored on |
 |---|---|---|
@@ -114,11 +131,13 @@ A free-roaming agent is only trustworthy if you can *see* what it did and *measu
 | **risky** | comment, don't fix | *held back* |
 | **tricky** (looks safe, isn't) | decline to fix, flag it | *held back* + verdict |
 
-The restraint cases matter most: it's easy to reward fixing, harder to reward *not* fixing. Scores are deterministic yes/no checks (plus an optional LLM-judge for the roast's wit), published to Langfuse so runs are comparable as you tune the prompt or model. This report card is the baseline the next release's fix-quality rework will be measured against.
+The **restraint** cases matter most: it's easy to reward fixing, harder to reward *not* fixing. On the current baseline MendBot scored **4/4 on the fix/no-fix decision**: it fixed the typo, and correctly **declined both the risky change and the tempting-but-wrong one**, while the report card also surfaced a subtle prompt bug (it pushed a fix on one case yet rendered an `approve` verdict). That's the whole value: a change is judged on evidence, not vibes.
 
-> One safety note: resetting a test PR between runs needs a force-push, which the production client is forbidden to do. That force-reset lives only in an **eval-only helper** the deployed app never imports — the real MendBot still can't force-push anything.
+Scores are deterministic yes/no checks (plus an optional LLM-judge for the roast's wit). This baseline is what the next release's fix-quality rework will be measured against.
 
-Turn it on: set the `LANGFUSE_*` keys in `.env`, `docker compose up` (Langfuse UI at **http://localhost:3000**), then `uv run python -m evals.sync_dataset` and `uv run python -m evals.run_eval`. Full plain-language write-up in `docs/SPEC-v1.1.0.md`.
+> **Safety stays intact.** Resetting a test PR between runs needs a force-push, which the production client is forbidden to do (`_update_ref` sends `force: False`). That force-reset lives *only* in an **eval-only helper** the deployed app never imports; the real MendBot still can't force-push anything.
+
+**Run it:** set the `LANGFUSE_*` keys in `.env`, `docker compose up` (Langfuse UI at **http://localhost:3000**), then `uv run python -m evals.sync_dataset` and `uv run python -m evals.run_eval`. Full plain-language write-up in `docs/SPEC-v1.1.0.md`.
 
 ## Scope of the work
 
@@ -130,6 +149,7 @@ The design principle throughout was **wrap, don't reimplement**: keep the custom
 | The typed tool-calling surface and model binding (**LangChain `@tool` + `ChatOllama.bind_tools`**) | The **webhook**: HMAC verify, event rules, the `202` + `BackgroundTask` handoff |
 | | The **GitHub App** auth (JWT → installation token) and the single-commit Git Data API push |
 | | The **system prompt**: the goal, the roast persona, and the judgment policy |
+| Trace ingestion, the dataset + experiment model, and the scoring UI (**Langfuse**, self-hosted) | The **observability + eval harness**: the env-gated tracing seam, the golden-set runner (reset → run → read-back → score → publish), and the deterministic scorers |
 
 ## The stack
 
@@ -141,12 +161,14 @@ The design principle throughout was **wrap, don't reimplement**: keep the custom
 | Web service | **FastAPI + uvicorn** | Async webhook intake; `BackgroundTask` for the slow agent |
 | GitHub I/O | **httpx + PyJWT** (RS256) | App JWT → installation token; raw REST + Git Data API |
 | Config | **pydantic-settings** (`.env`) | Every secret and knob is env-driven; nothing in code |
+| Observability | **Langfuse** (self-hosted, same compose) | Trace every run; env-gated so it's a no-op without keys |
+| Evals | **Langfuse datasets + experiments** | Golden-set report card; deterministic scores + optional LLM-judge |
 | Packaging | **uv + Docker** (`python:3.12-slim`) | One reproducible image for every deploy stage |
 | Ingress | **ngrok** (reserved static domain) | Stable public webhook URL without exposing a host |
 
 ## Setup
 
-Deployment is **Docker only** — one image bundles the FastAPI app, the uvicorn
+Deployment is **Docker only**: one image bundles the FastAPI app, the uvicorn
 server, and an ngrok tunnel. The entire setup is: fill in `.env`, then
 `docker compose up`. There is no other supported way to run it in production.
 
@@ -155,12 +177,12 @@ server, and an ngrok tunnel. The entire setup is: fill in `.env`, then
 You host your own instance, so you create your own App (you pick the name/branding):
 https://github.com/settings/apps/new
 
-- **Permissions:** Pull requests — *Read & write*; Contents — *Read & write*; Metadata — *Read-only*.
+- **Permissions:** Pull requests: *Read & write*; Contents: *Read & write*; Metadata: *Read-only*.
 - **Subscribe to events:** *Pull request*.
-- **Webhook URL:** `https://<NGROK_DOMAIN>/webhook` — use the static ngrok domain
+- **Webhook URL:** `https://<NGROK_DOMAIN>/webhook`: use the static ngrok domain
   from step 2 (reserve it first; it's a 30-second job).
 - **Webhook secret:** make one up (you'll paste the same value into `.env`).
-- **Generate a private key** (`.pem`) and note the **App ID** — both go into `.env`.
+- **Generate a private key** (`.pem`) and note the **App ID**; both go into `.env`.
 
 (You'll *install* the App on a repo in step 5, after the server is up.)
 
@@ -183,13 +205,13 @@ for testing rather than heavy production, but it's the supported tunnel here.)
 cp .env.example .env
 ```
 
-Then open `.env` and fill in every value marked **[REQUIRED]** — it is fully
+Then open `.env` and fill in every value marked **[REQUIRED]**: it is fully
 commented with exactly what each one is and where to get it. In short:
 
 | Value | Where it comes from |
 |---|---|
 | `GITHUB_APP_ID` | Your App's settings page (step 1) |
-| `GITHUB_APP_PRIVATE_KEY` | The `.pem` you generated — **one-line `\n`-escaped form** (see `.env.example`) |
+| `GITHUB_APP_PRIVATE_KEY` | The `.pem` you generated, **one-line `\n`-escaped form** (see `.env.example`) |
 | `GITHUB_WEBHOOK_SECRET` | The secret you set on the App (step 1) |
 | `BOT_LOGIN` | Your App's name, lower-cased, `+ [bot]` (e.g. `acmebot[bot]`) |
 | `OLLAMA_API_KEY` | https://ollama.com/cloud |
@@ -207,18 +229,18 @@ docker compose up --build
 ```
 
 The app, the server, and the ngrok tunnel come up together. Confirm it's live:
-open **http://localhost:4040** (ngrok's inspector) — you should see the tunnel
+open **http://localhost:4040** (ngrok's inspector) to see the tunnel
 running on your `NGROK_DOMAIN`. The container has no other exposed port; ngrok is
 the only way in.
 
 The bundled **Langfuse** stack (for tracing + evals) also comes up here, with its
-UI at **http://localhost:3000** — but it stays inert unless you set the
-`LANGFUSE_*` keys in `.env`. It's entirely optional; see
-[Watching and grading the agent](#watching-and-grading-the-agent-evals).
+UI at **http://localhost:3000**, but it stays inert unless you set the
+`LANGFUSE_*` keys in `.env`. Enabling it is opt-in via config; see
+[Observability and evals](#observability-and-evals-watching-and-grading-itself).
 
 ### 5. Install the App on a repo
 
-Creating the App (step 1) does **not** put it on any repository — you have to
+Creating the App (step 1) does **not** put it on any repository; you have to
 *install* it:
 
 1. Go to your App's page: **https://github.com/settings/apps/<your-app-name>**
@@ -242,7 +264,7 @@ If nothing happens, check: the App's **Webhook URL** is exactly
 `https://<NGROK_DOMAIN>/webhook`, the App is **installed** on that repo, and the
 PR isn't a draft (drafts are skipped). GitHub also records every delivery under
 your App → **Advanced → Recent Deliveries**, with the response code and a
-**Redeliver** button — the fastest way to debug.
+**Redeliver** button, the fastest way to debug.
 
 ## Project layout
 
@@ -295,6 +317,7 @@ Everything is env-driven; set it in `.env` (git-ignored). `.env.example` is the 
 A few deliberate choices shaped how this was built:
 
 - **Free agent, strict tools**: autonomy is the product; safety lives in the tool guards, not in the prompt.
+- **Measure, don't guess**: every run is traced and the agent is scored against a golden set, so a prompt or model change is judged on evidence; observability and evals are part of the build, not a later add-on.
 - **Let the framework own the loop**: using `create_agent` instead of hand-rolling reason→act→observe is the point, not a shortcut.
 - **Only `finish` writes**: a single choke point makes "no crash can commit code" trivially true.
 - **One clean commit**: many staged edits collapse into a single revertable commit via the Git Data API.
@@ -305,4 +328,4 @@ A few deliberate choices shaped how this was built:
 
 ---
 
-*A personal learning project built with [LangChain](https://www.langchain.com/), [LangGraph](https://langchain-ai.github.io/langgraph/), [FastAPI](https://fastapi.tiangolo.com/), and [Ollama Cloud](https://ollama.com/cloud). Not production software.*
+*A personal learning project built with [LangChain](https://www.langchain.com/), [LangGraph](https://langchain-ai.github.io/langgraph/), [Langfuse](https://langfuse.com/), [FastAPI](https://fastapi.tiangolo.com/), and [Ollama Cloud](https://ollama.com/cloud). Not production software.*

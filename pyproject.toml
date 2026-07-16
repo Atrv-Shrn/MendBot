@@ -18,6 +18,10 @@ dependencies = [
     "cryptography>=42.0.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",
+    # Observability + evals. In the base deps (not an extra) so the single image
+    # traces out of the box once the LANGFUSE_* keys are set — no separate build.
+    # Pinned to v3: the eval runner uses the v3 dataset-item run() API.
+    "langfuse>=3.0.0,<4.0.0",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +41,8 @@ packages = ["app"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Repo root on the path so tests can import the (non-installed) evals package.
+pythonpath = ["."]
 asyncio_mode = "auto"
 filterwarnings = [
     "ignore::DeprecationWarning",

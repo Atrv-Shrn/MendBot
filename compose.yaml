@@ -1,11 +1,56 @@
-# Always-on MendBot: the app + an ngrok tunnel for a public webhook URL.
-# Point GitHub's webhook at https://<your-ngrok-domain>/webhook.
-# Secrets (incl. NGROK_AUTHTOKEN / NGROK_DOMAIN) live in .env — see .env.example.
+# Always-on MendBot: the app + an ngrok tunnel for a public webhook URL, plus a
+# bundled Langfuse stack (UI at http://localhost:3000) that records and grades
+# the agent. Point GitHub's webhook at https://<your-ngrok-domain>/webhook.
+#
+# One command brings up everything:  docker compose up --build
+#
+# Langfuse is OPT-IN by config alone: leave LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+# blank in .env and MendBot runs exactly like v1.0.0 (no tracing). Fill them and
+# the app traces every review; Langfuse also auto-provisions a project with those
+# same keys on first boot. Secrets live in .env -- see .env.example.
+
+# Shared env for the two Langfuse services (web + worker). Infra secrets ship with
+# working defaults so the stack boots with a bare .env; override for a real deploy.
+x-langfuse-env: &langfuse-env
+  DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
+  SALT: ${LANGFUSE_SALT:-mendbot-local-salt-change-for-prod}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+  TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-true}
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: mendbot-local-redis
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
 services:
+  # --- MendBot: the webhook app -------------------------------------------
   mendbot:
     build: .
     env_file:
       - .env
+    # Override the app's Langfuse endpoint: inside this network the app reaches
+    # the Langfuse UI container directly (the .env value is for host-run evals).
+    # Deliberately NOT depends_on langfuse -- the webhook must stay responsive
+    # even while Langfuse is still starting; the first traces just queue.
+    environment:
+      - LANGFUSE_HOST=http://langfuse-web:3000
     # No published host port: the ngrok tunnel is the only ingress.
     # ngrok reaches this container as http://mendbot:8000 over the internal
     # network. (Add `ports: ["8000:8000"]` if you want local access too.)
@@ -34,3 +79,124 @@ services:
       mendbot:
         condition: service_healthy
     restart: unless-stopped
+
+  # --- Langfuse: record + grade the agent ---------------------------------
+  # UI at http://localhost:3000. Log in with LANGFUSE_INIT_USER_* from .env.
+  langfuse-web:
+    image: langfuse/langfuse:3
+    restart: unless-stopped
+    depends_on: &langfuse-depends-on
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-mendbot-local-nextauth-secret-change-for-prod}
+      # First-boot auto-provisioning. When the two project keys are blank (opted
+      # out), Langfuse skips init and just runs an empty, unconfigured instance.
+      LANGFUSE_INIT_ORG_ID: mendbot
+      LANGFUSE_INIT_ORG_NAME: MendBot
+      LANGFUSE_INIT_PROJECT_ID: mendbot
+      LANGFUSE_INIT_PROJECT_NAME: MendBot
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
+      LANGFUSE_INIT_USER_NAME: MendBot Admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    restart: unless-stopped
+    depends_on: *langfuse-depends-on
+    environment:
+      <<: *langfuse-env
+
+  # --- Langfuse infra (internal only; bound to loopback) ------------------
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - langfuse_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 1s
+
+  minio:
+    image: minio/minio
+    restart: unless-stopped
+    entrypoint: sh
+    # Create the 'langfuse' bucket before starting the server.
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    ports:
+      - "127.0.0.1:9090:9000"
+      - "127.0.0.1:9091:9001"
+    volumes:
+      - langfuse_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      timeout: 5s
+      retries: 5
+      start_period: 1s
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    command: --requirepass mendbot-local-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+volumes:
+  langfuse_postgres_data:
+    driver: local
+  langfuse_clickhouse_data:
+    driver: local
+  langfuse_clickhouse_logs:
+    driver: local
+  langfuse_minio_data:
+    driver: local

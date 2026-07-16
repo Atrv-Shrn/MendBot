@@ -42,6 +42,21 @@ class Settings(BaseSettings):
     # --- Agent ---
     AGENT_RECURSION_LIMIT: int = 40
 
+    # --- Langfuse (observability + evals) ---
+    # All optional. Tracing is OFF unless BOTH keys are present, so leaving these
+    # blank makes MendBot behave exactly like a build without Langfuse at all.
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    # Where the app reaches Langfuse. In the bundled compose stack the app talks
+    # to the langfuse-web container at http://langfuse-web:3000 (overridden there);
+    # host-run tooling (evals) uses http://localhost:3000.
+    LANGFUSE_HOST: str = "http://localhost:3000"
+
+    @property
+    def langfuse_enabled(self) -> bool:
+        """True only when both Langfuse keys are set — the tracing on/off switch."""
+        return bool(self.LANGFUSE_PUBLIC_KEY and self.LANGFUSE_SECRET_KEY)
+
     @property
     def github_private_key_pem(self) -> str:
         """The private key with normalized newlines.

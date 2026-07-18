@@ -2,8 +2,11 @@
 .git
 docs
 tests
+evals
 __pycache__
 *.pyc
 .env
+.env.example
 .pytest_cache
+.ruff_cache
 .claude

@@ -57,11 +57,16 @@ services:
     expose:
       - "8000"
     restart: unless-stopped
+    # start_period/start_interval: probe every 2s during startup so the container
+    # is marked healthy within seconds — ngrok gates on this (service_healthy),
+    # so without it the tunnel waited for the first 30s-interval probe.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 30s
+      start_interval: 2s
 
   ngrok:
     image: ngrok/ngrok:latest
